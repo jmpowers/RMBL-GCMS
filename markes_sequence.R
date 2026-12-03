@@ -13,7 +13,11 @@ filedate <- "260908" #update to YYMMDD date the file was copied off
 
 # Markes sequence ---------------------------------------------------------
 
-#Convert from Markes timestamp to UTC
+#Timezone note: all the times and timestamp numbers  were recorded as local time (mountain daylight time in the summer)
+#but write_csv converts everything to UTC (Z marking), so to make the times look like local times in the output files
+#this script sets all the timezones to UTC to start with
+
+#Convert from Markes timestamp to calender time
 markestime  <- function(x) as.POSIXct(as.POSIXlt(as.integer64(x)/10000000, origin = "0001-01-01",tz="UTC"))
 
 #Fill in gaps in a list of desorb start times by adding a time at the midpoint
@@ -55,7 +59,7 @@ sequ <- read_xml(paste0("data/Sequence", filedate, ".prj.xml")) %>%
          RecollectionType = X0.0.0.Markes.TD..SeqVar_RecollectionType,
          GCCycleTime = X0.0.0.Markes.TD..GCCycleTime) %>% 
   mutate(sequence.start = markestime(timestamp),
-         across(c(Desorb.End.Time, Desorb.Start.Time, Trap.Fire.Time), as.POSIXct),
+         across(c(Desorb.End.Time, Desorb.Start.Time, Trap.Fire.Time), \(x) as.POSIXct(x, tz="UTC")),
          Desorb.Start.Time = fill_starttime(Desorb.Start.Time),
          sequ.index = row_number()) #fill in missing times with midpoint of surrounding times
 
@@ -69,8 +73,7 @@ sequ$Desorb.Start.Time[3239:3240] <- sequ$Desorb.Start.Time[3238] + c(0.5,1)*60*
 #powershell "Get-ChildItem -Recurse c:\GCMSsolution\Data\Project1 | ForEach-Object {$_ | add-member -name "Owner" -membertype noteproperty -value (get-acl $_.fullname).owner -passthru} | Sort-Object fullname | Select FullName,CreationTime,LastWriteTime,Length,Owner | Export-Csv -Force -NoTypeInformation c:\GCMSsolution\Data\Project1\dir.csv"
 #Rename the resulting dir.csv with the date to dirYYMMDD.csv
 
-#TODO will this timezone work for everyone?
-windowstime <- function(x) as.POSIXct(strptime(x, format = "%m/%d/%Y %I:%M:%S %p"), tz=Sys.timezone())
+windowstime <- function(x) as.POSIXct(strptime(x, format = "%m/%d/%Y %I:%M:%S %p"), tz="UTC")
 
 qgdfiles <-  read_csv(paste0("data/dir",filedate,".csv")) %>% 
   mutate(across(c(CreationTime, LastWriteTime), windowstime),
@@ -93,16 +96,22 @@ users <- read_tsv("data/GCMS_users.tsv")
 # cd_offset: files created at least this many minutes after desorb start time 
 # cd_tolerance: fuzziness before or after (min)
 
-fuzzy_params <- read_csv("data/fuzzy_params.csv")
+fuzzy.params <- read_csv("data/fuzzy_params_date.csv") %>% 
+  mutate(across(starts_with("params"), \(x) as.POSIXct(x, tz="UTC")),
+    timeperiod = params_start %--% params_end)
 
-for(i in 1:nrow(fuzzy_params)) {
+custom.offsets <- read_csv("data/custom_offsets.csv") 
 
-thisyear <- fuzzy_params$year[i]
-cd_offset <- fuzzy_params$cd_offset[i]
-cd_tolerance <- fuzzy_params$cd_tolerance[i]
+for(i in 1:nrow(fuzzy.params)) {
 
-sequ.yr <- sequ %>% filter(year(sequence.start)==thisyear)
-qgdfiles.yr <- qgdfiles %>% filter(year(CreationTime)==thisyear) %>% 
+cd_offset <- fuzzy.params$cd_offset[i]
+cd_tolerance <- fuzzy.params$cd_tolerance[i]
+
+sequ.yr <- sequ %>% filter(sequence.start %within% fuzzy.params$timeperiod[i])
+qgdfiles.yr <- qgdfiles %>% 
+  left_join(custom.offsets, by="FileName") %>% mutate(FileOffset = replace_na(FileOffset, 0)) %>% 
+  mutate(OffsetCreationTime = CreationTime - minutes(cd_offset) - minutes(FileOffset)) %>% 
+  filter(OffsetCreationTime %within% fuzzy.params$timeperiod[i]) %>% 
   filter(!str_detect(FullName, "VMartin RMBL Data 2023")) #Val copied these files
 
 #check for duplicates
@@ -110,8 +119,8 @@ qgdfiles.yr <- qgdfiles %>% filter(year(CreationTime)==thisyear) %>%
 #two blanks in 2023 with same name
 
 #first add files that match desorb times
-sequ.merged <- difference_left_join(sequ.yr, qgdfiles.yr %>% mutate(CreationTime = CreationTime - minutes(cd_offset)),
-                     by=c("Desorb.Start.Time" = "CreationTime"), 
+sequ.merged <- difference_left_join(sequ.yr, qgdfiles.yr,
+                     by=c("Desorb.Start.Time" = "OffsetCreationTime"), 
                      max_dist = cd_tolerance * 60, distance_col = "create_desorb") %>% 
   add_count(result, name="fuzzy_n")# %>%  #result uniquely identifies each row in sequ, so this counts the created duplicates
   #group_by(result) %>% slice_min(create_desorb) %>% ungroup()# drop all but the best time match
@@ -121,14 +130,13 @@ qgdfiles.nomatch <- qgdfiles.yr %>% filter(!FileName %in% sequ.merged$FileName)
   
 sequ.file <- bind_rows(sequ.merged, qgdfiles.nomatch) %>% 
   mutate(markes_GC = markes_n - GC_n, #difference between position in Markes and GC runs - should match unless a skip happened
-         CreationTime = CreationTime + minutes(cd_offset), #restore back to original time
          CreationDate = date(CreationTime),
          SequenceDate = date(sequence.start),
          eithertime = pmin(CreationTime, Desorb.Start.Time, na.rm=T), #miniumum of the two times, or just one if the other is missing
          either_n = pmin(markes_n, GC_n, na.rm=T), #minimum of the two positions, or just one if the other is missing
          status = factor(paste(Tube.Status,	Unity.Deviation)), #collect Markes error messages from two columns
          project = str_extract(FullName, paste0(users$project, collapse = "|"))) %>% #parts of filename indicate the project
-  left_join(users)
+  left_join(users, by="project")
 
 sequ.summary <- sequ.file %>% 
   mutate(verdict="", sample="") %>% 
@@ -137,9 +145,9 @@ sequ.summary <- sequ.file %>%
            verdict, FileName, sample, user, FullName, id, fuzzy_n)) %>% #columns needed for annotating verdicts
   arrange(sequence.start, markes_n, eithertime) %>%
   mutate(desorb.Start.diff = c(NA, diff(Desorb.Start.Time))) %>% #time differences between desorptions
-  write_csv(paste0("output/gc",thisyear,".csv"))
+  write_csv(paste0("output/gc",fuzzy.params$season[i],".csv"))
 
 save(sequ.yr, qgdfiles.yr, sequ.file, cd_offset, cd_tolerance,  
-     file=paste0("output/markes_sequence",filedate,"_",thisyear,".rda"))
-
+     file=paste0("output/markes_sequence",filedate,"_",fuzzy.params$season[i],".rda"))
+print(fuzzy.params$season[i])
 }

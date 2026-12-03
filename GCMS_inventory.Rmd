@@ -20,15 +20,16 @@ img{ max-width:200%; height: auto; }
 ```{r setup, message=FALSE}
 library(tidyverse)
 library(knitr)
+library(plotly)
 knitr::opts_chunk$set(comment="", cache=T, warning = F, message = F, 
                       fig.path = "images/", dev="svglite", dev.args=list(fix_text_size=FALSE), fig.height=8, fig.width=8)
 #source("markes_sequence.R") #generates the following rda file
 filedate <- "260908" #update to YYMMDD date the file was copied off
-thisyear <- 2026
-load(paste0("output/markes_sequence",filedate,"_",thisyear,".rda"))
+thisseason <- "2026"
+load(paste0("output/markes_sequence",filedate,"_",thisseason,".rda"))
 ```
 
-Generated for `r thisyear` as of `r ymd(filedate)`
+Generated for `r thisseason` as of `r ymd(filedate)`
 
 # Fuzzy join diagnostics
 
@@ -38,15 +39,29 @@ sequ.file %>% count(fuzzy_n, year(eithertime)) %>%
 #sequ.file %>% filter(fuzzy_n > 1, fuzzy_n < 100) %>% View()
 nrow(sequ.yr); nrow(qgdfiles.yr); nrow(sequ.file) #TODO some duplicates created in the merge
 
-plot(y~ x,   data=data.frame(x = tail(sort(qgdfiles.yr$CreationTime - minutes(cd_offset)), 80), y = 1))
-points(y~ x, data=data.frame(x = tail(sort(sequ.yr$Desorb.Start.Time), 80), y = 1.02), col="blue")
+reverse_date <- scales::trans_new(name = "reverse_date", 
+                          transform = \(x) -as.numeric(x), 
+                          inverse = \(x) -as.numeric(x))
 
+lineup <- ggplot(sequ.file) +
+  geom_text(aes(y=Desorb.Start.Time, label=Tube), x=0.3, color="purple")+
+  geom_text(aes(y=Desorb.Start.Time, label=markes_n), x=0.6, color="blue")+
+  geom_point(aes(y=Desorb.Start.Time), x=1, color="blue", shape=1)+
+  geom_point(aes(y=OffsetCreationTime), x=2, color="black", shape=1) +
+  geom_text(aes(y=OffsetCreationTime, label=GC_n), x=2.2, color="black") +
+  geom_text(aes(y=OffsetCreationTime, label=create_desorb), x=2.4, color="red") +
+  geom_text(aes(y=OffsetCreationTime, label=FileName, hjust=0), x=2.7) +
+  geom_segment(aes(y=OffsetCreationTime, yend=Desorb.Start.Time, x=2, xend=1)) +
+  coord_cartesian(xlim=c(0, 6))+
+  scale_y_continuous(transform=reverse_date, labels=NULL) + theme_void()
+ggplotly(lineup) %>% style(textposition = "right")
+  
 tibble(alltimes = c(qgdfiles.yr$CreationTime, sequ.yr$Desorb.Start.Time),
        type = c(rep("qgdfiles",nrow(qgdfiles.yr)), rep("sequ",nrow(sequ.yr))),
        year = year(alltimes)) %>% 
   arrange(alltimes) %>% 
   mutate(timediff = c(0,as.numeric(diff(alltimes), units="mins")), n=row_number())  %>% 
-  filter(year==thisyear) %>% 
+  #filter(year==thisyear) %>% 
   ggplot(aes(x=n, y=timediff, color=type)) + geom_point(size=0.2) +
   geom_hline(yintercept=c(0, cd_offset), color="blue") +
   geom_hline(yintercept=c(cd_offset-cd_tolerance, cd_offset+cd_tolerance), color="red") +
